@@ -269,6 +269,38 @@ function buildSessionCookie(token, request, clear = false) {
   return parts.join('; ');
 }
 
+function sanitizeCustomizations(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  const clampInt = (val, min, max) => {
+    const num = Number(val);
+    if (!Number.isFinite(num)) return 0;
+    return Math.max(min, Math.min(max, Math.round(num)));
+  };
+
+  return rawList
+    .slice(0, 10)
+    .map((group) => {
+      if (!group || typeof group !== 'object') return null;
+      const name = String(group.name || '').trim().slice(0, 60);
+      if (!name) return null;
+      const type = group.type === 'multiple' ? 'multiple' : 'single';
+      const required = Boolean(group.required);
+      const options = (Array.isArray(group.options) ? group.options.slice(0, 20) : [])
+        .map((opt) => {
+          if (!opt || typeof opt !== 'object') return null;
+          const label = String(opt.label || '').trim().slice(0, 60);
+          if (!label) return null;
+          const priceDelta = clampInt(opt.priceDelta, -10000000, 10000000);
+          return { label, priceDelta };
+        })
+        .filter(Boolean);
+
+      if (options.length === 0) return null;
+      return { name, type, required, options };
+    })
+    .filter(Boolean);
+}
+
 function sanitizeProduct(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const name = String(raw.name || '').trim().slice(0, 120);
@@ -291,7 +323,8 @@ function sanitizeProduct(raw) {
     price,
     description,
     image,
-    featured: Boolean(raw.featured)
+    featured: Boolean(raw.featured),
+    customizations: sanitizeCustomizations(raw.customizations)
   };
 }
 

@@ -109,8 +109,16 @@ function notifyProductsChanged() {
   });
 }
 
+function cloneProduct(prod) {
+  if (!prod || typeof prod !== 'object') return prod;
+  return {
+    ...prod,
+    customizations: sanitizeProductCustomizations(prod.customizations)
+  };
+}
+
 function cloneDefaultProducts() {
-  return DEFAULT_PRODUCTS.map(prod => ({ ...prod }));
+  return DEFAULT_PRODUCTS.map(cloneProduct);
 }
 
 function mirrorProductsToLocalStorage(products) {
@@ -123,7 +131,7 @@ function mirrorProductsToLocalStorage(products) {
 
 function getProducts() {
   if (Array.isArray(productsMemoryCache)) {
-    return productsMemoryCache.map(prod => ({ ...prod }));
+    return productsMemoryCache.map(cloneProduct);
   }
   try {
     const stored = localStorage.getItem(PRODUCTS_STORAGE_KEY);
@@ -134,7 +142,9 @@ function getProducts() {
     }
     const parsed = JSON.parse(stored);
     if (Array.isArray(parsed)) {
-      return parsed.filter(p => p && typeof p === 'object' && typeof p.name === 'string');
+      return parsed
+        .filter(p => p && typeof p === 'object' && typeof p.name === 'string')
+        .map(cloneProduct);
     }
     return cloneDefaultProducts();
   } catch (e) {
@@ -143,7 +153,7 @@ function getProducts() {
 }
 
 function saveProducts(products) {
-  productsMemoryCache = products.map(prod => ({ ...prod }));
+  productsMemoryCache = products.map(cloneProduct);
   try {
     localStorage.setItem(PRODUCTS_STORAGE_KEY, JSON.stringify(products));
     return { ok: true };
@@ -185,7 +195,7 @@ async function fetchProductsFromServer() {
     const data = await res.json();
     if (data && data.ok && Array.isArray(data.products)) {
       cloudflareApiMode = true;
-      productsMemoryCache = data.products.map(prod => ({ ...prod }));
+      productsMemoryCache = data.products.map(cloneProduct);
       mirrorProductsToLocalStorage(productsMemoryCache);
       notifyProductsChanged();
       return getProducts();
@@ -227,7 +237,7 @@ async function saveProductsAsync(products) {
       }
 
       cloudflareApiMode = true;
-      productsMemoryCache = (data.products || products).map(prod => ({ ...prod }));
+      productsMemoryCache = (data.products || products).map(cloneProduct);
       mirrorProductsToLocalStorage(productsMemoryCache);
       notifyProductsChanged();
       return { ok: true, products: getProducts() };
@@ -259,6 +269,84 @@ function parsePrice(priceStr) {
 function formatPrice(amount) {
   if (!amount || amount <= 0) return 'A consultar';
   return '$ ' + amount.toLocaleString('es-AR');
+}
+
+function sanitizeProductCustomizations(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  const clampInt = (val, min, max) => {
+    const num = Number(val);
+    if (!Number.isFinite(num)) return 0;
+    return Math.max(min, Math.min(max, Math.round(num)));
+  };
+
+  return rawList
+    .slice(0, 10)
+    .map((group) => {
+      if (!group || typeof group !== 'object') return null;
+      const name = String(group.name || '').trim().slice(0, 60);
+      if (!name) return null;
+      const type = group.type === 'multiple' ? 'multiple' : 'single';
+      const required = Boolean(group.required);
+      const options = (Array.isArray(group.options) ? group.options.slice(0, 20) : [])
+        .map((opt) => {
+          if (!opt || typeof opt !== 'object') return null;
+          const label = String(opt.label || '').trim().slice(0, 60);
+          if (!label) return null;
+          const priceDelta = clampInt(opt.priceDelta, -10000000, 10000000);
+          return { label, priceDelta };
+        })
+        .filter(Boolean);
+
+      if (options.length === 0) return null;
+      return { name, type, required, options };
+    })
+    .filter(Boolean);
+}
+
+function formatPriceDelta(delta) {
+  const num = Number(delta) || 0;
+  if (num === 0) return '';
+  if (num > 0) return '+$' + num.toLocaleString('es-AR');
+  return '-$' + Math.abs(num).toLocaleString('es-AR');
+}
+
+function computeCustomizedUnitPrice(prod, selectedOptions = []) {
+  const baseNum = parsePrice(prod?.price);
+  const deltaSum = (Array.isArray(selectedOptions) ? selectedOptions : []).reduce(
+    (sum, opt) => sum + (Number(opt?.priceDelta) || 0),
+    0
+  );
+
+  if (baseNum > 0) {
+    const finalAmount = Math.max(0, baseNum + deltaSum);
+    return {
+      amount: finalAmount,
+      display: '$' + finalAmount.toLocaleString('es-AR')
+    };
+  }
+
+  return {
+    amount: 0,
+    display: prod?.price || 'Consultar'
+  };
+}
+
+function buildCartItemKey(name, selectedOptions = []) {
+  const baseName = String(name || '').trim().toLowerCase();
+  const normalizedOpts = (Array.isArray(selectedOptions) ? selectedOptions : [])
+    .map(opt => `${String(opt.groupName || '').trim()}::${String(opt.label || '').trim()}::${Number(opt.priceDelta) || 0}`)
+    .sort();
+  return `${baseName}|${normalizedOpts.join('||')}`;
+}
+
+function formatSelectedOptionsSummary(selectedOptions = []) {
+  if (!Array.isArray(selectedOptions) || selectedOptions.length === 0) return '';
+  return selectedOptions
+    .map((opt) => {
+      const deltaStr = formatPriceDelta(opt.priceDelta);
+      return `${opt.groupName}: ${opt.label}${deltaStr ? ` (${deltaStr})` : ''}`;
+    })
+    .join(' · ');
 }
 
 // ============================================================================
@@ -300,10 +388,15 @@ function getCart() {
     if (!Array.isArray(parsed)) return [];
     return parsed
       .filter(item => item && typeof item.name === 'string')
-      .map(item => ({
-        ...item,
-        quantity: Math.max(1, parseInt(item.quantity, 10) || 1)
-      }));
+      .map(item => {
+        const selectedOptions = Array.isArray(item.selectedOptions) ? item.selectedOptions : [];
+        return {
+          ...item,
+          selectedOptions,
+          cartKey: item.cartKey || buildCartItemKey(item.name, selectedOptions),
+          quantity: Math.max(1, parseInt(item.quantity, 10) || 1)
+        };
+      });
   } catch (e) {
     return [];
   }
@@ -315,18 +408,30 @@ function saveCart(cart) {
   renderCartDrawer();
 }
 
-function addToCart(product, quantity = 1) {
+function addToCart(product, quantity = 1, selectedOptions = []) {
   const qtyToAdd = Math.max(1, parseInt(quantity, 10) || 1);
+  const cleanOptions = Array.isArray(selectedOptions)
+    ? selectedOptions.map(opt => ({
+        groupName: String(opt.groupName || '').trim(),
+        label: String(opt.label || '').trim(),
+        priceDelta: Number(opt.priceDelta) || 0
+      }))
+    : [];
+  const cartKey = buildCartItemKey(product.name, cleanOptions);
+  const effectivePrice = computeCustomizedUnitPrice(product, cleanOptions).display;
+
   const cart = getCart();
-  const existing = cart.find(item => item.name === product.name);
+  const existing = cart.find(item => (item.cartKey || buildCartItemKey(item.name, item.selectedOptions)) === cartKey);
   if (existing) {
     existing.quantity = (parseInt(existing.quantity, 10) || 0) + qtyToAdd;
   } else {
     cart.push({
+      cartKey,
       name: product.name,
       category: product.category || 'Dulces',
       tag: product.tag || '',
-      price: product.price || 'Consultar',
+      price: effectivePrice,
+      selectedOptions: cleanOptions,
       image: product.image || 'https://images.unsplash.com/photo-1558961363-fa8fdf82db35?auto=format&fit=crop&w=400&q=80',
       quantity: qtyToAdd
     });
@@ -449,13 +554,8 @@ function initCartDrawer() {
     `;
     btn.addEventListener('click', openCartDrawer);
 
-    // Ubicar antes del botón de menú móvil
-    const menuBtn = header.querySelector('.menu-button');
-    if (menuBtn) {
-      header.insertBefore(btn, menuBtn);
-    } else {
-      header.appendChild(btn);
-    }
+    // Ubicar al final del header para mantener la canasta siempre a la derecha en todas las versiones
+    header.appendChild(btn);
   }
 
   updateCartBadges();
@@ -584,6 +684,7 @@ function renderCartDrawer() {
   const itemsHtml = cart.map((item, idx) => {
     const priceNum = parsePrice(item.price);
     const itemTotal = priceNum > 0 ? formatPrice(priceNum * item.quantity) : 'A consultar';
+    const optionsSummary = formatSelectedOptionsSummary(item.selectedOptions);
 
     return `
       <article class="cart-item" data-idx="${idx}">
@@ -593,6 +694,7 @@ function renderCartDrawer() {
             <h5 class="cart-item-title">${escapeHtml(item.name)}</h5>
             <button type="button" class="cart-item-del" data-del="${idx}" title="Eliminar de la canasta" aria-label="Eliminar ${escapeHtml(item.name)}">✕</button>
           </div>
+          ${optionsSummary ? `<p class="cart-item-options">${escapeHtml(optionsSummary)}</p>` : ''}
           <p class="cart-item-unit">${escapeHtml(item.price)} c/u</p>
           <div class="cart-item-bottom">
             <div class="qty-control">
@@ -781,7 +883,14 @@ function buildWhatsAppOrderUrl() {
   const itemsText = cart.map(item => {
     const unitNum = parsePrice(item.price);
     const subtotalText = unitNum > 0 ? formatPrice(unitNum * item.quantity) : 'A consultar';
-    return `• ${item.quantity}x ${item.name} (${item.price} c/u) = ${subtotalText}`;
+    let line = `• ${item.quantity}x ${item.name} (${item.price} c/u) = ${subtotalText}`;
+    if (Array.isArray(item.selectedOptions) && item.selectedOptions.length > 0) {
+      const optsText = item.selectedOptions
+        .map(o => `${o.groupName}: ${o.label}${o.priceDelta ? ` (${formatPriceDelta(o.priceDelta)})` : ''}`)
+        .join(' | ');
+      line += `\n  ↳ ${optsText}`;
+    }
+    return line;
   }).join('\n');
 
   const deliveryText = deliveryType === 'envio'
@@ -880,6 +989,62 @@ function openProductModal(prod) {
   }
 
   let currentModalQty = 1;
+  const groups = sanitizeProductCustomizations(prod.customizations);
+
+  const customizationsHtml = groups.length > 0
+    ? `
+      <div class="modal-customizations" id="modal-customizations">
+        ${groups.map((group, gIdx) => {
+          const isMultiple = group.type === 'multiple';
+          const hint = isMultiple ? 'Podés elegir varias' : 'Elegí una opción';
+          let optionsHtml = '';
+
+          if (!isMultiple && !group.required) {
+            optionsHtml += `
+              <label class="custom-option-pill">
+                <input type="radio" name="custom-group-${gIdx}" value="" checked />
+                <span class="custom-option-label">Sin preferencia</span>
+              </label>
+            `;
+          }
+
+          optionsHtml += group.options.map((opt, oIdx) => {
+            const deltaText = formatPriceDelta(opt.priceDelta);
+            const checkedAttr = !isMultiple && group.required && oIdx === 0 ? 'checked' : '';
+            return `
+              <label class="custom-option-pill">
+                <input type="${isMultiple ? 'checkbox' : 'radio'}"
+                       name="custom-group-${gIdx}"
+                       value="${oIdx}"
+                       data-group-idx="${gIdx}"
+                       data-opt-idx="${oIdx}"
+                       ${checkedAttr} />
+                <span class="custom-option-label">${escapeHtml(opt.label)}</span>
+                ${deltaText ? `<span class="custom-option-delta">${escapeHtml(deltaText)}</span>` : ''}
+              </label>
+            `;
+          }).join('');
+
+          return `
+            <div class="custom-group-block" data-custom-group="${gIdx}">
+              <div class="custom-group-header">
+                <div>
+                  <strong class="custom-group-name">${escapeHtml(group.name)}</strong>
+                  <span class="custom-group-hint">${hint}</span>
+                </div>
+                <span class="custom-group-badge ${group.required ? 'required' : ''}">
+                  ${group.required ? 'Obligatorio' : 'Opcional'}
+                </span>
+              </div>
+              <div class="custom-options-list">
+                ${optionsHtml}
+              </div>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    `
+    : '';
 
   overlay.innerHTML = `
     <div class="product-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title-elem">
@@ -896,11 +1061,12 @@ function openProductModal(prod) {
           </div>
           <h3 class="modal-title" id="modal-title-elem">${escapeHtml(prod.name)}</h3>
           <p class="modal-desc">${escapeHtml(prod.description)}</p>
+          ${customizationsHtml}
         </div>
 
         <div class="modal-actions-box">
           <div class="modal-price-row">
-            <span class="modal-price">${escapeHtml(prod.price || 'Consultar')}</span>
+            <span class="modal-price" id="modal-live-price">${escapeHtml(prod.price || 'Consultar')}</span>
             <div class="qty-control modal-qty">
               <button type="button" class="qty-btn" id="modal-qty-minus" aria-label="Restar">-</button>
               <span class="qty-val" id="modal-qty-display">1</span>
@@ -915,7 +1081,8 @@ function openProductModal(prod) {
             <a href="https://wa.me/${BAKERY_PHONE}?text=${encodeURIComponent('¡Hola Coco\'s Bakery! Quisiera consultar por el dulce: ' + prod.name)}" 
                target="_blank" 
                rel="noopener noreferrer" 
-               class="button button-secondary" 
+               class="button button-secondary modal-wa-btn" 
+               id="modal-wa-btn"
                style="width: 100%; font-size: 13px;">
               Consultar por WhatsApp <span>💬</span>
             </a>
@@ -929,9 +1096,57 @@ function openProductModal(prod) {
 
   const closeBtn = overlay.querySelector('.modal-close-btn');
   closeBtn?.addEventListener('click', closeModal);
-  overlay.addEventListener('click', (e) => {
+  overlay.onclick = (e) => {
     if (e.target === overlay) closeModal();
+  };
+
+  function getSelectedOptions() {
+    const selected = [];
+    groups.forEach((group, gIdx) => {
+      const checkedInputs = overlay.querySelectorAll(`input[name="custom-group-${gIdx}"]:checked`);
+      checkedInputs.forEach((input) => {
+        if (input.value === '') return;
+        const optIdx = Number(input.dataset.optIdx);
+        const opt = group.options[optIdx];
+        if (opt) {
+          selected.push({
+            groupName: group.name,
+            label: opt.label,
+            priceDelta: Number(opt.priceDelta) || 0
+          });
+        }
+      });
+    });
+    return selected;
+  }
+
+  function refreshModalPricing() {
+    const selected = getSelectedOptions();
+    const priceEl = overlay.querySelector('#modal-live-price');
+    const waBtn = overlay.querySelector('#modal-wa-btn');
+    const computed = computeCustomizedUnitPrice(prod, selected);
+
+    if (priceEl) {
+      priceEl.textContent = computed.display;
+    }
+    if (waBtn) {
+      const summary = formatSelectedOptionsSummary(selected);
+      const msg = summary
+        ? `¡Hola Coco's Bakery! Quisiera consultar por el dulce: ${prod.name} (${summary})`
+        : `¡Hola Coco's Bakery! Quisiera consultar por el dulce: ${prod.name}`;
+      waBtn.href = `https://wa.me/${BAKERY_PHONE}?text=${encodeURIComponent(msg)}`;
+    }
+  }
+
+  overlay.querySelectorAll('.modal-customizations input').forEach((input) => {
+    input.addEventListener('change', () => {
+      const groupEl = input.closest('.custom-group-block');
+      groupEl?.classList.remove('error');
+      refreshModalPricing();
+    });
   });
+
+  refreshModalPricing();
 
   // Selector de cantidad en modal
   const qtyMinus = overlay.querySelector('#modal-qty-minus');
@@ -952,7 +1167,22 @@ function openProductModal(prod) {
   });
 
   addBtn?.addEventListener('click', () => {
-    addToCart(prod, currentModalQty);
+    const selected = getSelectedOptions();
+    for (let gIdx = 0; gIdx < groups.length; gIdx++) {
+      const group = groups[gIdx];
+      if (!group.required) continue;
+      const hasChoice = overlay.querySelectorAll(`input[name="custom-group-${gIdx}"]:checked`).length > 0
+        && Array.from(overlay.querySelectorAll(`input[name="custom-group-${gIdx}"]:checked`)).some(el => el.value !== '');
+      if (!hasChoice) {
+        const groupEl = overlay.querySelector(`[data-custom-group="${gIdx}"]`);
+        groupEl?.classList.add('error');
+        groupEl?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        showToast(`Elegí al menos una opción en "${group.name}".`);
+        return;
+      }
+    }
+
+    addToCart(prod, currentModalQty, selected);
     closeModal();
     openCartDrawer();
   });
@@ -967,6 +1197,7 @@ function openProductModal(prod) {
 
   function closeModal() {
     overlay.classList.remove('active');
+    window.removeEventListener('keydown', handleKeydown);
   }
 }
 
@@ -999,7 +1230,9 @@ function initCataloguePage() {
       return;
     }
 
-    grid.innerHTML = filtered.map((prod, idx) => `
+    grid.innerHTML = filtered.map((prod, idx) => {
+      const hasCustomizations = Array.isArray(prod.customizations) && prod.customizations.length > 0;
+      return `
       <article class="product-card" data-idx="${idx}">
         <div class="product-media" title="Clic para ver detalles">
           <span class="badge-kind">${escapeHtml(prod.category || 'Especial')}</span>
@@ -1015,23 +1248,29 @@ function initCataloguePage() {
           <div class="product-footer">
             <span class="product-price">${escapeHtml(prod.price || 'Consultar')}</span>
             <div class="product-card-actions">
-              <button type="button" class="btn-card-add" data-add="${idx}" title="Agregar a la canasta">
-                Agregar <span>🛍️</span>
+              <button type="button" class="btn-card-add ${hasCustomizations ? 'btn-card-customize' : ''}" data-add="${idx}" title="${hasCustomizations ? 'Elegir opciones' : 'Agregar a la canasta'}">
+                ${hasCustomizations ? 'Personalizar <span>✨</span>' : 'Agregar <span>🛍️</span>'}
               </button>
             </div>
           </div>
         </div>
       </article>
-    `).join('');
+    `;
+    }).join('');
 
     // Listener para abrir modal al hacer clic en imagen o título
     grid.querySelectorAll('.product-card').forEach((card, i) => {
       const prod = filtered[i];
+      const hasCustomizations = Array.isArray(prod.customizations) && prod.customizations.length > 0;
       card.querySelector('.product-media')?.addEventListener('click', () => openProductModal(prod));
       card.querySelector('.product-title')?.addEventListener('click', () => openProductModal(prod));
       card.querySelector('[data-add]')?.addEventListener('click', (e) => {
         e.stopPropagation();
-        addToCart(prod, 1);
+        if (hasCustomizations) {
+          openProductModal(prod);
+        } else {
+          addToCart(prod, 1);
+        }
       });
     });
   }
@@ -1064,11 +1303,87 @@ function initIndexPage() {
   const treatGrid = document.querySelector('#featured-grid');
   if (!treatGrid) return;
 
+  const controlsEl = document.querySelector('#featured-carousel-controls');
+  const dotsEl = document.querySelector('#featured-dots');
+  const prevBtn = document.querySelector('#featured-prev');
+  const nextBtn = document.querySelector('#featured-next');
+  let activeSlideIdx = 0;
+  let scrollRaf = null;
+
+  function getCards() {
+    return Array.from(treatGrid.querySelectorAll('.product-card'));
+  }
+
+  function updateCarouselUI() {
+    const cards = getCards();
+    if (!controlsEl || !dotsEl) return;
+
+    const total = cards.length;
+    if (total <= 1) {
+      controlsEl.classList.add('hidden');
+      return;
+    }
+    controlsEl.classList.remove('hidden');
+
+    const maxScroll = Math.max(0, treatGrid.scrollWidth - treatGrid.clientWidth);
+    if (maxScroll <= 4) {
+      activeSlideIdx = 0;
+    } else if (treatGrid.scrollLeft >= maxScroll - 8) {
+      activeSlideIdx = total - 1;
+    } else {
+      const containerLeft = treatGrid.scrollLeft;
+      let closestIdx = 0;
+      let minDist = Infinity;
+      cards.forEach((card, i) => {
+        const cardLeft = card.offsetLeft - treatGrid.offsetLeft;
+        const dist = Math.abs(cardLeft - containerLeft);
+        if (dist < minDist) {
+          minDist = dist;
+          closestIdx = i;
+        }
+      });
+      activeSlideIdx = closestIdx;
+    }
+
+    dotsEl.querySelectorAll('.carousel-dot').forEach((dot, i) => {
+      const isActive = i === activeSlideIdx;
+      dot.classList.toggle('active', isActive);
+      dot.setAttribute('aria-selected', String(isActive));
+    });
+
+    if (prevBtn) prevBtn.disabled = treatGrid.scrollLeft <= 4;
+    if (nextBtn) nextBtn.disabled = maxScroll > 4 && treatGrid.scrollLeft >= maxScroll - 4;
+  }
+
+  function scrollToSlide(index) {
+    const cards = getCards();
+    if (!cards.length) return;
+    const clamped = Math.max(0, Math.min(index, cards.length - 1));
+    const targetCard = cards[clamped];
+    const targetLeft = Math.max(0, targetCard.offsetLeft - treatGrid.offsetLeft);
+    treatGrid.scrollTo({ left: targetLeft, behavior: 'smooth' });
+  }
+
+  prevBtn?.addEventListener('click', () => scrollToSlide(activeSlideIdx - 1));
+  nextBtn?.addEventListener('click', () => scrollToSlide(activeSlideIdx + 1));
+
+  treatGrid.addEventListener('scroll', () => {
+    if (scrollRaf) return;
+    scrollRaf = requestAnimationFrame(() => {
+      scrollRaf = null;
+      updateCarouselUI();
+    });
+  }, { passive: true });
+
+  window.addEventListener('resize', updateCarouselUI, { passive: true });
+
   function renderFeatured() {
     const allProducts = getProducts();
     const markedFavorites = allProducts.filter(prod => Boolean(prod.featured));
     const products = markedFavorites.length > 0 ? markedFavorites : allProducts.slice(0, 3);
-    treatGrid.innerHTML = products.map((prod, idx) => `
+    treatGrid.innerHTML = products.map((prod, idx) => {
+      const hasCustomizations = Array.isArray(prod.customizations) && prod.customizations.length > 0;
+      return `
       <article class="product-card">
         <div class="product-media" title="Clic para ver detalles">
           <span class="badge-kind">${escapeHtml(prod.category || 'Favorito')}</span>
@@ -1084,24 +1399,43 @@ function initIndexPage() {
           <div class="product-footer">
             <span class="product-price">${escapeHtml(prod.price || 'Consultar')}</span>
             <div class="product-card-actions">
-              <button type="button" class="btn-card-add" data-add-featured="${idx}" title="Agregar a la canasta">
-                Agregar <span>🛍️</span>
+              <button type="button" class="btn-card-add ${hasCustomizations ? 'btn-card-customize' : ''}" data-add-featured="${idx}" title="${hasCustomizations ? 'Elegir opciones' : 'Agregar a la canasta'}">
+                ${hasCustomizations ? 'Personalizar <span>✨</span>' : 'Agregar <span>🛍️</span>'}
               </button>
             </div>
           </div>
         </div>
       </article>
-    `).join('');
+    `;
+    }).join('');
 
     treatGrid.querySelectorAll('.product-card').forEach((card, i) => {
       const prod = products[i];
+      const hasCustomizations = Array.isArray(prod.customizations) && prod.customizations.length > 0;
       card.querySelector('.product-media')?.addEventListener('click', () => openProductModal(prod));
       card.querySelector('.product-title')?.addEventListener('click', () => openProductModal(prod));
       card.querySelector('[data-add-featured]')?.addEventListener('click', (e) => {
         e.stopPropagation();
-        addToCart(prod, 1);
+        if (hasCustomizations) {
+          openProductModal(prod);
+        } else {
+          addToCart(prod, 1);
+        }
       });
     });
+
+    if (dotsEl) {
+      dotsEl.innerHTML = products.map((prod, i) => `
+        <button type="button" class="carousel-dot${i === 0 ? ' active' : ''}" role="tab" aria-selected="${i === 0}" aria-label="Ver ${escapeHtml(prod.name)}" data-slide="${i}"></button>
+      `).join('');
+
+      dotsEl.querySelectorAll('.carousel-dot').forEach(dot => {
+        dot.addEventListener('click', () => scrollToSlide(Number(dot.dataset.slide)));
+      });
+    }
+
+    treatGrid.scrollLeft = 0;
+    requestAnimationFrame(updateCarouselUI);
   }
 
   renderFeatured();
@@ -1640,9 +1974,146 @@ function setupAdminCRUD(options = {}) {
   const resetBtn = document.querySelector('#admin-reset-btn');
   const tagInput = document.querySelector('#prod-tag');
   const tagChips = document.querySelectorAll('[data-tag-chip]');
+  const customGroupsContainer = document.querySelector('#custom-groups-container');
+  const addCustomGroupBtn = document.querySelector('#add-custom-group-btn');
 
   let currentImageData = '';
   let imageProcessingPromise = null;
+
+  function createOptionRowEl(opt = { label: '', priceDelta: 0 }) {
+    const row = document.createElement('div');
+    row.className = 'admin-custom-option-row';
+    const deltaVal = Number(opt?.priceDelta) || 0;
+    row.innerHTML = `
+      <input type="text" class="form-control custom-opt-label" maxlength="60" placeholder="Opción (ej. Mediana 20cm)" value="${escapeHtml(opt?.label || '')}" />
+      <div class="admin-price-delta-wrap" title="Diferencia de precio en pesos (0 = sin cambio)">
+        <span class="delta-prefix">$</span>
+        <input type="number" class="form-control custom-opt-delta" step="1" placeholder="0" value="${deltaVal !== 0 ? deltaVal : ''}" />
+      </div>
+      <button type="button" class="btn-icon btn-delete custom-opt-remove" title="Quitar opción" aria-label="Quitar opción">✕</button>
+    `;
+    row.querySelector('.custom-opt-remove')?.addEventListener('click', () => {
+      const list = row.parentElement;
+      row.remove();
+      if (list && list.children.length === 0) {
+        list.appendChild(createOptionRowEl({ label: '', priceDelta: 0 }));
+      }
+    });
+    return row;
+  }
+
+  function createGroupCardEl(group = { name: '', type: 'single', required: false, options: [{ label: '', priceDelta: 0 }] }) {
+    const card = document.createElement('div');
+    card.className = 'admin-custom-group';
+    const typeVal = group?.type === 'multiple' ? 'multiple' : 'single';
+    card.innerHTML = `
+      <div class="admin-custom-group-head">
+        <input type="text" class="form-control custom-group-title" maxlength="60" placeholder="Nombre del grupo (ej. Tamaño, Relleno, Extras)" value="${escapeHtml(group?.name || '')}" />
+        <button type="button" class="btn-icon btn-delete custom-group-remove" title="Eliminar grupo" aria-label="Eliminar grupo">✕</button>
+      </div>
+      <div class="admin-custom-group-controls">
+        <select class="form-control custom-group-type">
+          <option value="single" ${typeVal === 'single' ? 'selected' : ''}>Elegir 1 opción</option>
+          <option value="multiple" ${typeVal === 'multiple' ? 'selected' : ''}>Elegir varias (Extras)</option>
+        </select>
+        <label class="admin-custom-required-toggle">
+          <input type="checkbox" class="custom-group-required" ${group?.required ? 'checked' : ''} />
+          <span>Obligatorio</span>
+        </label>
+      </div>
+      <div class="admin-custom-options-list"></div>
+      <button type="button" class="button button-secondary admin-add-opt-btn">+ Agregar opción</button>
+    `;
+
+    const optionsList = card.querySelector('.admin-custom-options-list');
+    const opts = Array.isArray(group?.options) && group.options.length > 0
+      ? group.options
+      : [{ label: '', priceDelta: 0 }];
+    opts.forEach((opt) => optionsList?.appendChild(createOptionRowEl(opt)));
+
+    card.querySelector('.admin-add-opt-btn')?.addEventListener('click', () => {
+      if (optionsList && optionsList.children.length >= 20) {
+        showToast('Máximo 20 opciones por grupo.');
+        return;
+      }
+      const newRow = createOptionRowEl({ label: '', priceDelta: 0 });
+      optionsList?.appendChild(newRow);
+      newRow.querySelector('.custom-opt-label')?.focus();
+    });
+
+    card.querySelector('.custom-group-remove')?.addEventListener('click', () => {
+      card.remove();
+    });
+
+    return card;
+  }
+
+  function renderCustomizationBuilder(groups = []) {
+    if (!customGroupsContainer) return;
+    customGroupsContainer.innerHTML = '';
+    sanitizeProductCustomizations(groups).forEach((group) => {
+      customGroupsContainer.appendChild(createGroupCardEl(group));
+    });
+  }
+
+  function readCustomizationBuilder() {
+    if (!customGroupsContainer) return { ok: true, customizations: [] };
+    const cards = Array.from(customGroupsContainer.querySelectorAll('.admin-custom-group'));
+    const result = [];
+
+    for (const card of cards) {
+      const groupName = (card.querySelector('.custom-group-title')?.value || '').trim();
+      const type = card.querySelector('.custom-group-type')?.value === 'multiple' ? 'multiple' : 'single';
+      const required = Boolean(card.querySelector('.custom-group-required')?.checked);
+
+      const optionRows = Array.from(card.querySelectorAll('.admin-custom-option-row'));
+      const options = [];
+      let hasAnyFilledOpt = false;
+
+      for (const row of optionRows) {
+        const label = (row.querySelector('.custom-opt-label')?.value || '').trim();
+        const rawDelta = (row.querySelector('.custom-opt-delta')?.value || '').trim();
+        if (!label && !rawDelta) continue;
+        hasAnyFilledOpt = true;
+        if (!label) {
+          return { ok: false, error: 'Completá el nombre de todas las opciones de personalización o quitá las vacías.' };
+        }
+        const parsedDelta = rawDelta === '' ? 0 : Math.round(Number(rawDelta));
+        if (!Number.isFinite(parsedDelta)) {
+          return { ok: false, error: `El ajuste de precio en "${label}" no es válido.` };
+        }
+        options.push({ label: label.slice(0, 60), priceDelta: parsedDelta });
+      }
+
+      if (!groupName && !hasAnyFilledOpt) continue;
+      if (!groupName) {
+        return { ok: false, error: 'Ingresá un nombre para el grupo de personalización (ej. Tamaño o Relleno).' };
+      }
+      if (options.length === 0) {
+        return { ok: false, error: `Agregá al menos una opción dentro del grupo "${groupName}".` };
+      }
+
+      result.push({
+        name: groupName.slice(0, 60),
+        type,
+        required,
+        options
+      });
+    }
+
+    return { ok: true, customizations: sanitizeProductCustomizations(result) };
+  }
+
+  addCustomGroupBtn?.addEventListener('click', () => {
+    if (!customGroupsContainer) return;
+    if (customGroupsContainer.children.length >= 10) {
+      showToast('Máximo 10 grupos de personalización por producto.');
+      return;
+    }
+    const card = createGroupCardEl();
+    customGroupsContainer.appendChild(card);
+    card.querySelector('.custom-group-title')?.focus();
+  });
 
   function syncTagChipStates() {
     const currentVal = (tagInput?.value || '').trim().toLowerCase();
@@ -1793,6 +2264,7 @@ function setupAdminCRUD(options = {}) {
             <span class="badge-kind" style="position: static;">${escapeHtml(prod.category)}</span>
             ${prod.tag ? `<span class="badge-tag" style="position: static;">${escapeHtml(prod.tag)}</span>` : ''}
             ${prod.featured ? `<span class="badge-featured">En inicio ♥</span>` : ''}
+            ${Array.isArray(prod.customizations) && prod.customizations.length > 0 ? `<span class="badge-customizable">✨ ${prod.customizations.length} ${prod.customizations.length === 1 ? 'opción' : 'opciones'}</span>` : ''}
             <span class="admin-item-price">${escapeHtml(prod.price || 'Consultar')}</span>
           </div>
         </div>
@@ -1910,6 +2382,7 @@ function setupAdminCRUD(options = {}) {
     if (priceEl) priceEl.value = prod.price || '';
     if (descEl) descEl.value = prod.description || '';
     if (featuredEl) featuredEl.checked = Boolean(prod.featured);
+    renderCustomizationBuilder(prod.customizations || []);
 
     if (fileInput) fileInput.value = '';
     if (urlInput) {
@@ -1936,6 +2409,7 @@ function setupAdminCRUD(options = {}) {
     imageProcessingPromise = null;
     updateImagePreview('');
     syncTagChipStates();
+    renderCustomizationBuilder([]);
     if (!keepFeedback) setFormFeedback('');
   }
 
@@ -1977,6 +2451,13 @@ function setupAdminCRUD(options = {}) {
         return;
       }
 
+      const customRead = readCustomizationBuilder();
+      if (!customRead.ok) {
+        setFormFeedback(customRead.error);
+        showToast(customRead.error);
+        return;
+      }
+
       const imageSrc = currentImageData || normalizeImageInput(urlInput?.value) || FALLBACK_PRODUCT_IMAGE;
 
       const productPayload = {
@@ -1986,7 +2467,8 @@ function setupAdminCRUD(options = {}) {
         price,
         description,
         image: imageSrc,
-        featured
+        featured,
+        customizations: customRead.customizations
       };
 
       const isEditing = editIdx >= 0 && editIdx < products.length;
